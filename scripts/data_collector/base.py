@@ -305,7 +305,14 @@ class Normalize:
         df = self._normalize_obj.normalize(df)
         if df is not None and not df.empty:
             if self._end_date is not None:
-                _mask = pd.to_datetime(df[self._date_field_name]) <= pd.Timestamp(self._end_date)
+                # Use format='mixed' to handle both date-only and datetime strings
+                try:
+                    df_dates = pd.to_datetime(df[self._date_field_name], format='mixed', errors='coerce')
+                except (ValueError, TypeError):
+                    # Fallback: try without format specification
+                    df_dates = pd.to_datetime(df[self._date_field_name], errors='coerce')
+                end_date_ts = pd.Timestamp(self._end_date)
+                _mask = df_dates <= end_date_ts
                 df = df[_mask]
             df.to_csv(self._target_dir.joinpath(file_path.name), index=False)
 

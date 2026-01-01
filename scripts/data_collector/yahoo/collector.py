@@ -263,14 +263,108 @@ class YahooCollectorCN1min(YahooCollectorCN):
 
 class YahooCollectorUS(YahooCollector, ABC):
     def get_instrument_list(self):
+        # CUSTOM_SYMBOLS_PATCH: Allow custom symbols via environment variable
+        import os
+        custom_symbols = os.environ.get('QLIB_CUSTOM_SYMBOLS')
+        if custom_symbols:
+            symbols = custom_symbols.split(',') + [
+                "^GSPC",
+                "^NDX",
+                "^DJI",
+            ]
+            logger.info(f"Using custom symbols: {len(symbols)} symbols")
+            return symbols
+        
         logger.info("get US stock symbols......")
-        symbols = get_us_stock_symbols() + [
-            "^GSPC",
-            "^NDX",
-            "^DJI",
-        ]
-        logger.info(f"get {len(symbols)} symbols.")
-        return symbols
+        
+        # Try to get symbols from S&P 500 list using multiple methods
+        try:
+            logger.info("Attempting to fetch S&P 500 symbols...")
+            
+            # Method 1: Try Wikipedia with lxml parser
+            try:
+                from io import StringIO
+                url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+                response = requests.get(url, timeout=10)
+                if response.status_code == 200:
+                    # Try with lxml first (faster)
+                    try:
+                        tables = pd.read_html(StringIO(response.text), flavor='lxml')
+                    except:
+                        # Fallback to html5lib
+                        tables = pd.read_html(StringIO(response.text), flavor='html5lib')
+                    
+                    if tables:
+                        sp500_df = tables[0]
+                        if 'Symbol' in sp500_df.columns:
+                            sp500_symbols = sp500_df['Symbol'].tolist()
+                            logger.info(f"Successfully fetched {len(sp500_symbols)} S&P 500 symbols from Wikipedia")
+                            
+                            # Add major indices
+                            symbols = sp500_symbols + [
+                                "^GSPC",  # S&P 500 index
+                                "^NDX",   # NASDAQ 100 index
+                                "^DJI",   # Dow Jones index
+                            ]
+                            logger.info(f"Total symbols: {len(symbols)}")
+                            return symbols
+            except Exception as e1:
+                logger.warning(f"Wikipedia method failed: {e1}")
+            
+            # Method 2: Try direct CSV from GitHub or other reliable source
+            try:
+                # Use a GitHub gist or raw CSV file with S&P 500 symbols
+                csv_url = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/master/data/constituents.csv"
+                response = requests.get(csv_url, timeout=10)
+                if response.status_code == 200:
+                    df = pd.read_csv(StringIO(response.text))
+                    if 'Symbol' in df.columns:
+                        sp500_symbols = df['Symbol'].tolist()
+                        logger.info(f"Successfully fetched {len(sp500_symbols)} S&P 500 symbols from GitHub")
+                        symbols = sp500_symbols + ["^GSPC", "^NDX", "^DJI"]
+                        logger.info(f"Total symbols: {len(symbols)}")
+                        return symbols
+            except Exception as e2:
+                logger.warning(f"GitHub CSV method failed: {e2}")
+                
+        except Exception as e:
+            logger.warning(f"Failed to fetch S&P 500 symbols: {e}")
+        
+        # Fallback: Try original method
+        try:
+            symbols = get_us_stock_symbols() + [
+                "^GSPC",
+                "^NDX",
+                "^DJI",
+            ]
+            logger.info(f"get {len(symbols)} symbols from original method.")
+            return symbols
+        except Exception as e:
+            logger.error(f"Failed to fetch symbols from original method: {e}")
+            logger.error("Trying to use existing Qlib instruments as fallback...")
+            
+            # Final fallback: Use existing Qlib instruments
+            try:
+                import qlib
+                from qlib.config import REG_US
+                from qlib.data import D
+                
+                qlib_data_path = os.environ.get('QLIB_DATA_PATH', '~/.qlib/qlib_data/us_data')
+                qlib.init(provider_uri=qlib_data_path, region=REG_US)
+                instruments = D.instruments('all')
+                
+                # Filter out non-stock symbols
+                stock_symbols = [s for s in instruments if not s.startswith('^') and s not in ['market', 'filter_pipe']]
+                
+                if stock_symbols:
+                    symbols = stock_symbols + ["^GSPC", "^NDX", "^DJI"]
+                    logger.info(f"Using {len(stock_symbols)} existing Qlib instruments")
+                    return symbols
+            except Exception as e2:
+                logger.error(f"Failed to get existing instruments: {e2}")
+            
+            logger.error("All methods failed. Set QLIB_CUSTOM_SYMBOLS environment variable with comma-separated symbols")
+            raise ValueError("Could not fetch symbol list. Please set QLIB_CUSTOM_SYMBOLS environment variable.")
 
     def download_index_data(self):
         pass
@@ -392,18 +486,49 @@ class YahooNormalize(BaseNormalize):
         columns = copy.deepcopy(YahooNormalize.COLUMNS)
         df = df.copy()
         df.set_index(date_field_name, inplace=True)
-        df.index = pd.to_datetime(df.index)
-        df.index = df.index.tz_localize(None)
+        # Handle mixed date formats (date-only vs datetime strings)
+        try:
+            df.index = pd.to_datetime(df.index, format='mixed', errors='coerce')
+        except (ValueError, TypeError):
+            # Fallback: try without format specification
+            df.index = pd.to_datetime(df.index, errors='coerce')
+        # Remove any NaT values that couldn't be parsed
+        df = df[~df.index.isna()]
+        # Ensure index is DatetimeIndex before calling tz_localize
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index, errors='coerce')
+            df = df[~df.index.isna()]
+        # Remove timezone info if present
+        if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
         df = df[~df.index.duplicated(keep="first")]
         if calendar_list is not None:
-            df = df.reindex(
-                pd.DataFrame(index=calendar_list)
-                .loc[
-                    pd.Timestamp(df.index.min()).date() : pd.Timestamp(df.index.max()).date()
-                    + pd.Timedelta(hours=23, minutes=59)
-                ]
-                .index
-            )
+            # Convert calendar_list to timezone-naive Timestamps
+            calendar_ts_list = []
+            for cal in calendar_list:
+                if isinstance(cal, pd.Timestamp):
+                    cal_ts = cal.tz_localize(None) if cal.tz is not None else cal
+                else:
+                    cal_ts = pd.to_datetime(cal)
+                    if cal_ts.tz is not None:
+                        cal_ts = cal_ts.tz_localize(None)
+                calendar_ts_list.append(cal_ts.normalize())
+            
+            # Use Timestamp for slicing instead of .date() to avoid KeyError
+            min_date = pd.Timestamp(df.index.min()).normalize()
+            max_date = pd.Timestamp(df.index.max()).normalize() + pd.Timedelta(hours=23, minutes=59)
+            
+            try:
+                calendar_df = pd.DataFrame(index=calendar_ts_list)
+                df = df.reindex(
+                    calendar_df.loc[min_date:max_date].index
+                )
+            except (KeyError, ValueError) as e:
+                # Fallback: filter calendar_list to date range and reindex
+                calendar_ts = pd.DatetimeIndex(calendar_ts_list)
+                mask = (calendar_ts >= min_date) & (calendar_ts <= max_date)
+                filtered_calendar = [cal for cal, m in zip(calendar_ts_list, mask) if m]
+                df = df.reindex(pd.DatetimeIndex(filtered_calendar))
         df.sort_index(inplace=True)
         df.loc[(df["volume"] <= 0) | np.isnan(df["volume"]), list(set(df.columns) - {symbol_field_name})] = np.nan
 
@@ -933,10 +1058,12 @@ class Run(BaseRun):
     def update_data_to_bin(
         self,
         qlib_data_1d_dir: str,
+        trading_date: str = None,
         end_date: str = None,
         check_data_length: int = None,
         delay: float = 1,
         exists_skip: bool = False,
+        skip_download: bool = False,
     ):
         """update yahoo data to bin
 
@@ -945,6 +1072,8 @@ class Run(BaseRun):
         qlib_data_1d_dir: str
             the qlib data to be updated for yahoo, usually from: https://github.com/microsoft/qlib/tree/main/scripts#download-cn-data
 
+        trading_date: str
+            start datetime for data update (YYYY-MM-DD). If None, automatically determined from calendar (last date - 1 day)
         end_date: str
             end datetime, default ``pd.Timestamp(trading_date + pd.Timedelta(days=1))``; open interval(excluding end)
         check_data_length: int
@@ -953,6 +1082,8 @@ class Run(BaseRun):
             time.sleep(delay), default 1
         exists_skip: bool
             exists skip, by default False
+        skip_download: bool
+            skip download step and go directly to normalization (useful if data is already downloaded), by default False
         Notes
         -----
             If the data in qlib_data_dir is incomplete, np.nan will be populated to trading_date for the previous trading day
@@ -960,6 +1091,7 @@ class Run(BaseRun):
         Examples
         -------
             $ python collector.py update_data_to_bin --qlib_data_1d_dir <user data dir> --trading_date <start date> --end_date <end date>
+            $ python collector.py update_data_to_bin --qlib_data_1d_dir <user data dir> --skip_download  # Skip download, only normalize
         """
 
         if self.interval.lower() != "1d":
@@ -973,15 +1105,35 @@ class Run(BaseRun):
             )
 
         # start/end date
-        calendar_df = pd.read_csv(Path(qlib_data_1d_dir).joinpath("calendars/day.txt"))
-        trading_date = (pd.Timestamp(calendar_df.iloc[-1, 0]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        if trading_date is None:
+            # Automatically determine trading_date from calendar (last date - 1 day)
+            calendar_df = pd.read_csv(Path(qlib_data_1d_dir).joinpath("calendars/day.txt"))
+            trading_date = (pd.Timestamp(calendar_df.iloc[-1, 0]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            logger.info(f"Auto-determined trading_date from calendar: {trading_date}")
+        else:
+            logger.info(f"Using provided trading_date: {trading_date}")
 
         if end_date is None:
             end_date = (pd.Timestamp(trading_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-        # download data from yahoo
-        # NOTE: when downloading data from YahooFinance, max_workers is recommended to be 1
-        self.download_data(delay=delay, start=trading_date, end=end_date, check_data_length=check_data_length)
+        # download data from yahoo (skip if requested)
+        if not skip_download:
+            logger.info("Downloading data from Yahoo Finance...")
+            # NOTE: when downloading data from YahooFinance, max_workers is recommended to be 1
+            self.download_data(delay=delay, start=trading_date, end=end_date, check_data_length=check_data_length)
+        else:
+            logger.info("Skipping download step (--skip_download=True). Proceeding directly to normalization...")
+            # Check if source directory exists and has files
+            csv_files = list(self.source_dir.glob("*.csv")) if self.source_dir.exists() else []
+            if len(csv_files) == 0:
+                logger.warning(f"Source directory {self.source_dir} is empty or doesn't exist!")
+                logger.warning(f"Found {len(csv_files)} CSV files in source directory.")
+                logger.warning("Cannot proceed with normalization without source data.")
+                logger.warning("Either run without --skip_download or ensure source data exists.")
+                return
+            else:
+                logger.info(f"Found {len(csv_files)} CSV files in source directory. Proceeding with normalization...")
+        
         # NOTE: a larger max_workers setting here would be faster
         self.max_workers = (
             max(multiprocessing.cpu_count() - 2, 1)

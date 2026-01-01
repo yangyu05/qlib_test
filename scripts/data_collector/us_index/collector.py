@@ -110,7 +110,24 @@ class WIKIIndex(IndexBase):
         """
         _calendar_list = getattr(self, "_calendar_list", None)
         if _calendar_list is None:
-            _calendar_list = list(filter(lambda x: x >= self.bench_start_date, get_calendar_list("US_ALL")))
+            # Ensure bench_start_date is timezone-naive for comparison
+            bench_date = self.bench_start_date
+            if bench_date.tz is not None:
+                bench_date = bench_date.tz_localize(None)
+            
+            # Get calendar list and ensure all dates are timezone-naive
+            calendar_dates = get_calendar_list("US_ALL")
+            calendar_naive = []
+            for cal_date in calendar_dates:
+                if isinstance(cal_date, pd.Timestamp):
+                    cal_naive = cal_date.tz_localize(None) if cal_date.tz is not None else cal_date
+                else:
+                    cal_naive = pd.to_datetime(cal_date)
+                    if cal_naive.tz is not None:
+                        cal_naive = cal_naive.tz_localize(None)
+                calendar_naive.append(cal_naive)
+            
+            _calendar_list = list(filter(lambda x: x >= bench_date, calendar_naive))
             setattr(self, "_calendar_list", _calendar_list)
         return _calendar_list
 
