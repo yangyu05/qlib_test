@@ -615,14 +615,20 @@ def generate_minutes_calendar_from_daily(
     daily_format: str = "%Y-%m-%d"
     res = []
     for _day in calendars:
-        for _range in [am_range, pm_range]:
-            res.append(
-                pd.date_range(
-                    f"{pd.Timestamp(_day).strftime(daily_format)} {_range[0]}",
-                    f"{pd.Timestamp(_day).strftime(daily_format)} {_range[1]}",
-                    freq=freq,
+        # Handle None pm_range (for continuous trading like US markets)
+        ranges = [am_range]
+        if pm_range is not None:
+            ranges.append(pm_range)
+        
+        for _range in ranges:
+            if _range is not None:
+                res.append(
+                    pd.date_range(
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {_range[0]}",
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {_range[1]}",
+                        freq=freq,
+                    )
                 )
-            )
 
     return pd.Index(sorted(set(np.hstack(res))))
 
@@ -712,6 +718,8 @@ def calc_adjusted_price(
     frequence: str,
     consistent_1d: bool = True,
     calc_paused: bool = True,
+    am_range: tuple = None,
+    pm_range: tuple = None,
 ) -> pd.DataFrame:
     """calc adjusted price
     This method does 4 things.
@@ -734,17 +742,63 @@ def calc_adjusted_price(
     df = df.copy()
     df.drop_duplicates(subset=_date_field_name, inplace=True)
     df.sort_values(_date_field_name, inplace=True)
+    
+    # Get symbol - handle case where symbol might be None/NaN
+    if _symbol_field_name not in df.columns:
+        logger.warning(f"Column {_symbol_field_name} not found in DataFrame, cannot calculate adjusted price")
+        return df
+    
     symbol = df.iloc[0][_symbol_field_name]
+    if pd.isna(symbol) or symbol is None:
+        # Try to find a valid symbol
+        first_valid_idx = df[_symbol_field_name].first_valid_index()
+        if first_valid_idx is None:
+            logger.warning(f"DataFrame has no valid {_symbol_field_name} values, cannot calculate adjusted price")
+            return df
+        symbol = df.loc[first_valid_idx, _symbol_field_name]
+        if pd.isna(symbol) or symbol is None:
+            logger.warning(f"Symbol is None/NaN, cannot calculate adjusted price")
+            return df
+    
+    # Ensure symbol is a string and not None
+    symbol = str(symbol).upper() if symbol is not None else None
+    if symbol is None or symbol == 'NAN' or symbol == 'NONE':
+        logger.warning(f"Invalid symbol value, cannot calculate adjusted price")
+        return df
+    
     df[_date_field_name] = pd.to_datetime(df[_date_field_name])
     # get 1d data from qlib
-    _start = pd.Timestamp(df[_date_field_name].min()).strftime("%Y-%m-%d")
+    _start = pd.Timestamp(df[_date_field_name].min()).strftime("%Y-%m-%d") if hasattr(df[_date_field_name].min(), 'strftime') else pd.Timestamp(df[_date_field_name].min()).strftime("%Y-%m-%d")
     _end = (pd.Timestamp(df[_date_field_name].max()) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    data_1d: pd.DataFrame = get_1d_data(_date_field_name, _symbol_field_name, symbol, _start, _end, _1d_data_all)
+    
+    try:
+        data_1d: pd.DataFrame = get_1d_data(_date_field_name, _symbol_field_name, symbol, _start, _end, _1d_data_all)
+    except Exception as e:
+        logger.warning(f"Error getting 1d data for symbol {symbol}: {e}, continuing without 1d data")
+        data_1d = None
     data_1d = data_1d.copy()
     if data_1d is None or data_1d.empty:
-        df["factor"] = 1 / df.loc[df["close"].first_valid_index()]["close"]
+        # Get first valid close price index
+        first_close_idx = df["close"].first_valid_index()
+        if first_close_idx is None:
+            logger.warning(f"No valid close prices found for symbol {symbol}, setting factor to 1.0")
+            df["factor"] = 1.0
+        else:
+            df["factor"] = 1 / df.loc[first_close_idx, "close"]
         # TODO: np.nan or 1 or 0
         df["paused"] = np.nan
+        # Ensure symbol field is set (handle case where index might be DatetimeIndex)
+        first_valid_symbol_idx = df[_symbol_field_name].first_valid_index()
+        if first_valid_symbol_idx is not None:
+            df[_symbol_field_name] = df.loc[first_valid_symbol_idx, _symbol_field_name]
+        else:
+            # If no valid symbol index, try to get from original data
+            if _symbol_field_name in df.columns:
+                # Symbol already in columns, keep it
+                pass
+            else:
+                # Set symbol from the variable we extracted earlier
+                df[_symbol_field_name] = symbol
     else:
         # NOTE: volume is np.nan or volume <= 0, paused = 1
         # FIXME: find a more accurate data source
@@ -759,10 +813,56 @@ def calc_adjusted_price(
         #   - data_1d.close: `data_1d.adjclose / (close for the first trading day that is not np.nan)`
         def _calc_factor(df_1d: pd.DataFrame):
             try:
-                _date = pd.Timestamp(pd.Timestamp(df_1d[_date_field_name].iloc[0]).date())
-                df_1d["factor"] = data_1d.loc[_date]["close"] / df_1d.loc[df_1d["close"].last_valid_index()]["close"]
-                df_1d["paused"] = data_1d.loc[_date]["paused"]
-            except Exception:
+                # Check if we have valid date data
+                if df_1d.empty or _date_field_name not in df_1d.columns:
+                    df_1d["factor"] = np.nan
+                    df_1d["paused"] = np.nan
+                    return df_1d
+                
+                first_date_val = df_1d[_date_field_name].iloc[0]
+                if pd.isna(first_date_val) or first_date_val is None:
+                    df_1d["factor"] = np.nan
+                    df_1d["paused"] = np.nan
+                    return df_1d
+                
+                _date = pd.Timestamp(pd.Timestamp(first_date_val).date())
+                if _date is None or pd.isna(_date):
+                    df_1d["factor"] = np.nan
+                    df_1d["paused"] = np.nan
+                    return df_1d
+                
+                last_close_idx = df_1d["close"].last_valid_index()
+                if last_close_idx is None:
+                    # No valid close prices in this group
+                    df_1d["factor"] = np.nan
+                    df_1d["paused"] = np.nan
+                    return df_1d
+                
+                # Check if _date exists in data_1d index
+                if _date not in data_1d.index:
+                    df_1d["factor"] = np.nan
+                    df_1d["paused"] = np.nan
+                    return df_1d
+                
+                # Safely access data_1d
+                data_1d_row = data_1d.loc[_date]
+                if isinstance(data_1d_row, pd.Series):
+                    close_val = data_1d_row.get("close", np.nan)
+                    paused_val = data_1d_row.get("paused", np.nan)
+                else:
+                    # If it's a DataFrame (multiple rows), take first
+                    close_val = data_1d_row.iloc[0].get("close", np.nan) if hasattr(data_1d_row, 'iloc') else np.nan
+                    paused_val = data_1d_row.iloc[0].get("paused", np.nan) if hasattr(data_1d_row, 'iloc') else np.nan
+                
+                last_close_val = df_1d.loc[last_close_idx, "close"]
+                if pd.isna(close_val) or pd.isna(last_close_val) or last_close_val == 0:
+                    df_1d["factor"] = np.nan
+                else:
+                    df_1d["factor"] = close_val / last_close_val
+                df_1d["paused"] = paused_val
+            except (KeyError, IndexError, TypeError, AttributeError) as e:
+                # Handle cases where _date might not be in data_1d index, or other errors
+                logger.debug(f"Error in _calc_factor: {e}, setting factor and paused to NaN")
                 df_1d["factor"] = np.nan
                 df_1d["paused"] = np.nan
             return df_1d
@@ -771,24 +871,62 @@ def calc_adjusted_price(
         if consistent_1d:
             # the date sequence is consistent with 1d
             df.set_index(_date_field_name, inplace=True)
+            # Use provided market hours or default to Chinese market hours
+            if am_range is None:
+                am_range = ("09:30:00", "11:29:00")
+            if pm_range is None:
+                pm_range = ("13:00:00", "14:59:00")
+            
+            # For intraday data, use dates from input DataFrame instead of data_1d
+            # This ensures we preserve all dates from the source data
+            if frequence in ["1min", "5min", "15min", "30min", "1h"]:
+                # Extract dates directly from input DataFrame (which already has all dates from normalize_yahoo)
+                if isinstance(df.index, pd.DatetimeIndex):
+                    input_dates = sorted(set(df.index.date))
+                else:
+                    input_dates = sorted(set(pd.DatetimeIndex(pd.to_datetime(df.index)).date))
+                calendar_dates = pd.DatetimeIndex([pd.Timestamp(d) for d in input_dates])
+            else:
+                # For daily data, use dates from data_1d
+                if data_1d is not None and not data_1d.empty:
+                    # Ensure we get a DatetimeIndex, not a Series
+                    date_series = data_1d.reset_index()[_date_field_name].drop_duplicates()
+                    calendar_dates = pd.DatetimeIndex(pd.to_datetime(date_series))
+                else:
+                    calendar_dates = pd.DatetimeIndex([])
+            
             df = df.reindex(
                 generate_minutes_calendar_from_daily(
-                    calendars=pd.to_datetime(data_1d.reset_index()[_date_field_name].drop_duplicates()),
+                    calendars=calendar_dates,
                     freq=frequence,
-                    am_range=("09:30:00", "11:29:00"),
-                    pm_range=("13:00:00", "14:59:00"),
+                    am_range=am_range,
+                    pm_range=pm_range,
                 )
             )
-            df[_symbol_field_name] = df.loc[df[_symbol_field_name].first_valid_index()][_symbol_field_name]
+            # Get symbol from first valid index - handle None case
+            first_valid_symbol_idx = df[_symbol_field_name].first_valid_index()
+            if first_valid_symbol_idx is not None:
+                df[_symbol_field_name] = df.loc[first_valid_symbol_idx, _symbol_field_name]
+            else:
+                # If no valid symbol index found, use the symbol we extracted earlier
+                # This can happen if all symbol values are NaN after processing
+                logger.warning(f"No valid {_symbol_field_name} found after processing, using symbol: {symbol}")
+                df[_symbol_field_name] = symbol
             df.index.names = [_date_field_name]
             df.reset_index(inplace=True)
     for _col in ["open", "close", "high", "low", "volume"]:
         if _col not in df.columns:
             continue
+        # Only apply factor adjustment where factor is not NaN
+        # If factor is NaN (e.g., because data_1d doesn't have that date), skip adjustment
         if _col == "volume":
-            df[_col] = df[_col] / df["factor"]
+            # For volume, divide by factor where factor is not NaN
+            mask = df["factor"].notna()
+            df.loc[mask, _col] = df.loc[mask, _col] / df.loc[mask, "factor"]
         else:
-            df[_col] = df[_col] * df["factor"]
+            # For prices, multiply by factor where factor is not NaN
+            mask = df["factor"].notna()
+            df.loc[mask, _col] = df.loc[mask, _col] * df.loc[mask, "factor"]
     if calc_paused:
         df = calc_paused_num(df, _date_field_name, _symbol_field_name)
     return df

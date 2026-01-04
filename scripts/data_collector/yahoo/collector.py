@@ -73,7 +73,7 @@ class YahooCollector(BaseCollector):
         delay: float
             time.sleep(delay), default 0
         interval: str
-            freq, value from [1min, 1d], default 1min
+            freq, value from [1min, 5min, 15min, 30min, 1h, 1d], default 1d
         start: str
             start datetime, default None
         end: str
@@ -99,7 +99,14 @@ class YahooCollector(BaseCollector):
 
     def init_datetime(self):
         if self.interval == self.INTERVAL_1min:
-            self.start_datetime = max(self.start_datetime, self.DEFAULT_START_DATETIME_1MIN)
+            # Convert DEFAULT_START_DATETIME_1MIN to Timestamp for comparison
+            default_start = pd.Timestamp(self.DEFAULT_START_DATETIME_1MIN)
+            self.start_datetime = max(self.start_datetime, default_start)
+        elif self.interval in [self.INTERVAL_5min, self.INTERVAL_15min, self.INTERVAL_30min, self.INTERVAL_1h]:
+            # Use same default start as 1min for intraday intervals
+            # Convert DEFAULT_START_DATETIME_1MIN to Timestamp for comparison
+            default_start = pd.Timestamp(self.DEFAULT_START_DATETIME_1MIN)
+            self.start_datetime = max(self.start_datetime, default_start)
         elif self.interval == self.INTERVAL_1d:
             pass
         else:
@@ -127,10 +134,24 @@ class YahooCollector(BaseCollector):
         error_msg = f"{symbol}-{interval}-{start}-{end}"
 
         def _show_logging_func():
-            if interval == YahooCollector.INTERVAL_1min and show_1min_logging:
+            if interval in [YahooCollector.INTERVAL_1min, "1m", "1min"] and show_1min_logging:
                 logger.warning(f"{error_msg}:{_resp}")
 
-        interval = "1m" if interval in ["1m", "1min"] else interval
+        # Map Qlib interval names to Yahoo Finance interval names
+        interval_map = {
+            "1min": "1m",
+            "1m": "1m",
+            "5min": "5m",
+            "5m": "5m",
+            "15min": "15m",
+            "15m": "15m",
+            "30min": "30m",
+            "30m": "30m",
+            "1h": "1h",
+            "60m": "1h",
+            "1d": "1d",
+        }
+        interval = interval_map.get(interval.lower(), interval)
         try:
             _resp = Ticker(symbol, asynchronous=False).history(interval=interval, start=start, end=end)
             if isinstance(_resp, pd.DataFrame):
@@ -155,7 +176,16 @@ class YahooCollector(BaseCollector):
         @deco_retry(retry_sleep=self.delay, retry=self.retry)
         def _get_simple(start_, end_):
             self.sleep()
-            _remote_interval = "1m" if interval == self.INTERVAL_1min else interval
+            # Map interval to Yahoo Finance format
+            interval_map = {
+                self.INTERVAL_1min: "1m",
+                self.INTERVAL_5min: "5m",
+                self.INTERVAL_15min: "15m",
+                self.INTERVAL_30min: "30m",
+                self.INTERVAL_1h: "1h",
+                self.INTERVAL_1d: "1d",
+            }
+            _remote_interval = interval_map.get(interval, interval)
             resp = self.get_data_from_remote(
                 symbol,
                 interval=_remote_interval,
@@ -174,11 +204,21 @@ class YahooCollector(BaseCollector):
                 _result = _get_simple(start_datetime, end_datetime)
             except ValueError as e:
                 pass
-        elif interval == self.INTERVAL_1min:
+        elif interval in [self.INTERVAL_1min, self.INTERVAL_5min, self.INTERVAL_15min, self.INTERVAL_30min, self.INTERVAL_1h]:
+            # For intraday intervals, chunk requests to avoid API limits
+            # Use 7 days for 1min, longer periods for larger intervals
+            chunk_days_map = {
+                self.INTERVAL_1min: 7,
+                self.INTERVAL_5min: 30,
+                self.INTERVAL_15min: 60,
+                self.INTERVAL_30min: 90,
+                self.INTERVAL_1h: 180,
+            }
+            chunk_days = chunk_days_map.get(interval, 7)
             _res = []
             _start = self.start_datetime
             while _start < self.end_datetime:
-                _tmp_end = min(_start + pd.Timedelta(days=7), self.end_datetime)
+                _tmp_end = min(_start + pd.Timedelta(days=chunk_days), self.end_datetime)
                 try:
                     _resp = _get_simple(_start, _tmp_end)
                     _res.append(_resp)
@@ -385,6 +425,22 @@ class YahooCollectorUS1min(YahooCollectorUS):
     pass
 
 
+class YahooCollectorUS5min(YahooCollectorUS):
+    pass
+
+
+class YahooCollectorUS15min(YahooCollectorUS):
+    pass
+
+
+class YahooCollectorUS30min(YahooCollectorUS):
+    pass
+
+
+class YahooCollectorUS1h(YahooCollectorUS):
+    pass
+
+
 class YahooCollectorIN(YahooCollector, ABC):
     def get_instrument_list(self):
         logger.info("get INDIA stock symbols......")
@@ -482,7 +538,18 @@ class YahooNormalize(BaseNormalize):
     ):
         if df.empty:
             return df
-        symbol = df.loc[df[symbol_field_name].first_valid_index(), symbol_field_name]
+        
+        # Get first valid index for symbol field
+        first_valid_idx = df[symbol_field_name].first_valid_index()
+        if first_valid_idx is None:
+            logger.warning(f"DataFrame has no valid {symbol_field_name} values, skipping normalization")
+            return pd.DataFrame()
+        symbol = df.loc[first_valid_idx, symbol_field_name]
+        
+        # Validate symbol is not None/NaN
+        if pd.isna(symbol) or symbol is None:
+            logger.warning(f"Symbol is None/NaN in DataFrame, skipping normalization")
+            return pd.DataFrame()
         columns = copy.deepcopy(YahooNormalize.COLUMNS)
         df = df.copy()
         df.set_index(date_field_name, inplace=True)
@@ -512,11 +579,63 @@ class YahooNormalize(BaseNormalize):
                     cal_ts = pd.to_datetime(cal)
                     if cal_ts.tz is not None:
                         cal_ts = cal_ts.tz_localize(None)
-                calendar_ts_list.append(cal_ts.normalize())
+                # Only normalize if the calendar timestamp is at midnight (daily data)
+                # For intraday data, preserve the time component
+                if cal_ts.hour == 0 and cal_ts.minute == 0 and cal_ts.second == 0:
+                    calendar_ts_list.append(cal_ts.normalize())
+                else:
+                    calendar_ts_list.append(cal_ts)
             
-            # Use Timestamp for slicing instead of .date() to avoid KeyError
-            min_date = pd.Timestamp(df.index.min()).normalize()
-            max_date = pd.Timestamp(df.index.max()).normalize() + pd.Timedelta(hours=23, minutes=59)
+            # Use Timestamp for slicing - preserve time component for intraday data
+            min_date = pd.Timestamp(df.index.min())
+            max_date = pd.Timestamp(df.index.max())
+            
+            # For intraday data, check if we need to extend the calendar
+            # If data has dates beyond the calendar, generate additional calendar entries
+            if min_date.hour != 0 or min_date.minute != 0:
+                # Intraday data - check if we need to extend calendar
+                data_dates = set(pd.to_datetime(df.index).date)
+                calendar_dates = set(pd.to_datetime(calendar_ts_list).date)
+                missing_dates = data_dates - calendar_dates
+                
+                if missing_dates:
+                    # Generate additional calendar entries for missing dates
+                    # Extract the time pattern from existing calendar entries
+                    if len(calendar_ts_list) > 0:
+                        # Get unique times from existing calendar (for intraday data)
+                        existing_times = sorted(set([pd.Timestamp(ts).time() for ts in calendar_ts_list 
+                                                     if pd.Timestamp(ts).hour != 0 or pd.Timestamp(ts).minute != 0]))
+                        
+                        if not existing_times:
+                            # No intraday times found, generate standard 5min intervals
+                            # US market hours: 09:30:00 to 15:59:00
+                            existing_times = []
+                            for hour in range(9, 16):
+                                for minute in range(0, 60, 5):
+                                    if hour == 9 and minute < 30:
+                                        continue
+                                    if hour == 15 and minute > 59:
+                                        break
+                                    existing_times.append(pd.Timestamp(f"2025-01-01 {hour:02d}:{minute:02d}:00").time())
+                        
+                        # Generate timestamps for missing dates using the same time pattern
+                        for missing_date in missing_dates:
+                            missing_date_ts = pd.Timestamp(missing_date)
+                            for time_val in existing_times:
+                                combined_ts = pd.Timestamp.combine(missing_date_ts.date(), time_val)
+                                calendar_ts_list.append(combined_ts)
+                        
+                        # Sort and deduplicate
+                        calendar_ts_list = sorted(set(calendar_ts_list))
+            
+            # For daily data, normalize to date range; for intraday, use exact timestamps
+            if min_date.hour == 0 and min_date.minute == 0:
+                # Daily data - normalize to date range
+                min_date = min_date.normalize()
+                max_date = max_date.normalize() + pd.Timedelta(hours=23, minutes=59)
+            else:
+                # Intraday data - use exact timestamps
+                pass
             
             try:
                 calendar_df = pd.DataFrame(index=calendar_ts_list)
@@ -547,7 +666,11 @@ class YahooNormalize(BaseNormalize):
             df.loc[_mask, _tmp_cols] = df.loc[_mask, _tmp_cols] / 100
             _count += 1
             if _count >= 10:
-                _symbol = df.loc[df[symbol_field_name].first_valid_index()]["symbol"]
+                first_valid_idx = df[symbol_field_name].first_valid_index()
+                if first_valid_idx is not None:
+                    _symbol = df.loc[first_valid_idx, symbol_field_name]
+                else:
+                    _symbol = "UNKNOWN"
                 logger.warning(
                     f"{_symbol} `change` is abnormal for {_count} consecutive days, please check the specific data file carefully"
                 )
@@ -609,7 +732,11 @@ class YahooNormalize1d(YahooNormalize, ABC):
         -----
             For incremental updates(append) to Yahoo 1D data, user need to use a close that is not 0 on the first trading day of the existing data
         """
-        df = df.loc[df["close"].first_valid_index() :]
+        first_close_idx = df["close"].first_valid_index()
+        if first_close_idx is None:
+            # No valid close prices, return 0 or raise error
+            raise ValueError("No valid close prices found in DataFrame")
+        df = df.loc[first_close_idx:]
         _close = df["close"].iloc[0]
         return _close
 
@@ -704,7 +831,51 @@ class YahooNormalize1min(YahooNormalize, ABC):
         """
         super(YahooNormalize1min, self).__init__(date_field_name, symbol_field_name)
         qlib.init(provider_uri=qlib_data_1d_dir)
-        self.all_1d_data = D.features(D.instruments("all"), ["$paused", "$volume", "$factor", "$close"], freq="day")
+        
+        # Try to load 1d data to verify the directory is properly set up
+        try:
+            # Try to get calendar first (this is a simpler check)
+            try:
+                calendar = D.calendar(freq="day")
+                if len(calendar) == 0:
+                    raise ValueError("Calendar is empty")
+            except Exception as cal_e:
+                raise ValueError(
+                    f"Qlib data directory {qlib_data_1d_dir} does not have a valid calendar for 'day' frequency.\n"
+                    f"Calendar error: {cal_e}\n"
+                    f"Please ensure you have 1d data properly set up in Qlib before normalizing intraday data."
+                ) from cal_e
+            
+            # Try to load a small sample of data to verify instruments exist
+            self.all_1d_data = D.features(D.instruments("all"), ["$paused", "$volume", "$factor", "$close"], freq="day")
+            
+            # Check if we got any actual stock data (not just empty DataFrame)
+            if self.all_1d_data.empty:
+                raise ValueError("Loaded data is empty - no stock instruments found")
+            
+            # Check if we have actual stock symbols (not just system instruments)
+            if hasattr(self.all_1d_data.index, 'get_level_values'):
+                instrument_level = self.all_1d_data.index.get_level_values('instrument').unique()
+                stock_instruments = [inst for inst in instrument_level if inst not in ['market', 'filter_pipe']]
+                if len(stock_instruments) == 0:
+                    raise ValueError("No stock instruments found in loaded data")
+                    
+        except ValueError as ve:
+            # Re-raise our custom ValueError as-is
+            raise
+        except Exception as e:
+            # Wrap other errors with helpful message
+            error_msg = str(e)
+            if "does not contain data for" in error_msg or "can't find a freq" in error_msg or "instrument" in error_msg.lower():
+                raise ValueError(
+                    f"Qlib data directory {qlib_data_1d_dir} does not contain proper 1d data.\n"
+                    f"Error: {error_msg}\n"
+                    f"Please ensure you have 1d data properly set up in Qlib before normalizing intraday data.\n"
+                    f"You can download 1d data using:\n"
+                    f"  python collector.py download_data --source_dir <source> --normalize_dir <normalize> --region US --interval 1d\n"
+                    f"  python collector.py update_data_to_bin --qlib_data_1d_dir {qlib_data_1d_dir} --trading_date <date>"
+                ) from e
+            raise
 
     def _get_1d_calendar_list(self) -> Iterable[pd.Timestamp]:
         return list(D.calendar(freq="day"))
@@ -762,6 +933,211 @@ class YahooNormalizeUS1min(YahooNormalizeUS, YahooNormalize1min):
 
     def _get_1d_calendar_list(self):
         return get_calendar_list("US_ALL")
+
+    def symbol_to_yahoo(self, symbol):
+        return fname_to_code(symbol)
+
+
+class YahooNormalizeUS5min(YahooNormalizeUS, YahooNormalize1min):
+    """Normalize 5min data using 1d data as reference"""
+    CALC_PAUSED_NUM = False
+    # US market hours: 9:30 AM - 4:00 PM ET (continuous, no lunch break)
+    # For continuous trading, set pm_range to None and handle in generate method
+    AM_RANGE = ("09:30:00", "15:59:00")
+    PM_RANGE = None
+
+    def _get_calendar_list(self) -> Iterable[pd.Timestamp]:
+        # Use 1d calendar as base, but we'll extend it in normalize_yahoo if needed
+        return self.generate_5min_from_daily(self.calendar_list_1d)
+    
+    def adjusted_price(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Override to pass correct market hours for US 5min data"""
+        df = calc_adjusted_price(
+            df=df,
+            _date_field_name=self._date_field_name,
+            _symbol_field_name=self._symbol_field_name,
+            frequence="5min",  # Use correct frequency
+            consistent_1d=self.CONSISTENT_1d,
+            calc_paused=self.CALC_PAUSED_NUM,
+            _1d_data_all=self.all_1d_data,
+            am_range=self.AM_RANGE,  # Pass US market hours
+            pm_range=self.PM_RANGE,  # None for continuous trading
+        )
+        return df
+
+    def generate_5min_from_daily(self, calendars: Iterable) -> pd.Index:
+        # For US markets with continuous trading, only use AM_RANGE
+        # The utility function will skip None pm_range
+        if self.PM_RANGE is None:
+            # Generate calendar for continuous trading hours
+            daily_format = "%Y-%m-%d"
+            res = []
+            for _day in calendars:
+                res.append(
+                    pd.date_range(
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[0]}",
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[1]}",
+                        freq="5min",
+                    )
+                )
+            return pd.Index(sorted(set(np.hstack(res))))
+        else:
+            return generate_minutes_calendar_from_daily(
+                calendars, freq="5min", am_range=self.AM_RANGE, pm_range=self.PM_RANGE
+            )
+
+    def _get_1d_calendar_list(self):
+        return get_calendar_list("US_ALL")
+
+    def symbol_to_yahoo(self, symbol):
+        return fname_to_code(symbol)
+
+
+class YahooNormalizeUS15min(YahooNormalizeUS, YahooNormalize1min):
+    """Normalize 15min data using 1d data as reference"""
+    CALC_PAUSED_NUM = False
+    # US market hours: 9:30 AM - 4:00 PM ET (continuous, no lunch break)
+    AM_RANGE = ("09:30:00", "15:59:00")
+    PM_RANGE = None
+
+    def _get_calendar_list(self) -> Iterable[pd.Timestamp]:
+        return self.generate_15min_from_daily(self.calendar_list_1d)
+
+    def generate_15min_from_daily(self, calendars: Iterable) -> pd.Index:
+        if self.PM_RANGE is None:
+            daily_format = "%Y-%m-%d"
+            res = []
+            for _day in calendars:
+                res.append(
+                    pd.date_range(
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[0]}",
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[1]}",
+                        freq="15min",
+                    )
+                )
+            return pd.Index(sorted(set(np.hstack(res))))
+        else:
+            return generate_minutes_calendar_from_daily(
+                calendars, freq="15min", am_range=self.AM_RANGE, pm_range=self.PM_RANGE
+            )
+
+    def _get_1d_calendar_list(self):
+        return get_calendar_list("US_ALL")
+
+    def adjusted_price(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Override to pass correct market hours and frequency for US 15min data"""
+        df = calc_adjusted_price(
+            df=df,
+            _date_field_name=self._date_field_name,
+            _symbol_field_name=self._symbol_field_name,
+            frequence="15min",
+            consistent_1d=self.CONSISTENT_1d,
+            calc_paused=self.CALC_PAUSED_NUM,
+            _1d_data_all=self.all_1d_data,
+            am_range=self.AM_RANGE,
+            pm_range=self.PM_RANGE,
+        )
+        return df
+
+    def symbol_to_yahoo(self, symbol):
+        return fname_to_code(symbol)
+
+
+class YahooNormalizeUS30min(YahooNormalizeUS, YahooNormalize1min):
+    """Normalize 30min data using 1d data as reference"""
+    CALC_PAUSED_NUM = False
+    # US market hours: 9:30 AM - 4:00 PM ET (continuous, no lunch break)
+    AM_RANGE = ("09:30:00", "15:59:00")
+    PM_RANGE = None
+
+    def _get_calendar_list(self) -> Iterable[pd.Timestamp]:
+        return self.generate_30min_from_daily(self.calendar_list_1d)
+
+    def generate_30min_from_daily(self, calendars: Iterable) -> pd.Index:
+        if self.PM_RANGE is None:
+            daily_format = "%Y-%m-%d"
+            res = []
+            for _day in calendars:
+                res.append(
+                    pd.date_range(
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[0]}",
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[1]}",
+                        freq="30min",
+                    )
+                )
+            return pd.Index(sorted(set(np.hstack(res))))
+        else:
+            return generate_minutes_calendar_from_daily(
+                calendars, freq="30min", am_range=self.AM_RANGE, pm_range=self.PM_RANGE
+            )
+
+    def _get_1d_calendar_list(self):
+        return get_calendar_list("US_ALL")
+
+    def adjusted_price(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Override to pass correct market hours and frequency for US 30min data"""
+        df = calc_adjusted_price(
+            df=df,
+            _date_field_name=self._date_field_name,
+            _symbol_field_name=self._symbol_field_name,
+            frequence="30min",
+            consistent_1d=self.CONSISTENT_1d,
+            calc_paused=self.CALC_PAUSED_NUM,
+            _1d_data_all=self.all_1d_data,
+            am_range=self.AM_RANGE,
+            pm_range=self.PM_RANGE,
+        )
+        return df
+
+    def symbol_to_yahoo(self, symbol):
+        return fname_to_code(symbol)
+
+
+class YahooNormalizeUS1h(YahooNormalizeUS, YahooNormalize1min):
+    """Normalize 1h data using 1d data as reference"""
+    CALC_PAUSED_NUM = False
+    # US market hours: 9:30 AM - 4:00 PM ET (continuous, no lunch break)
+    AM_RANGE = ("09:30:00", "15:59:00")
+    PM_RANGE = None
+
+    def _get_calendar_list(self) -> Iterable[pd.Timestamp]:
+        return self.generate_1h_from_daily(self.calendar_list_1d)
+
+    def generate_1h_from_daily(self, calendars: Iterable) -> pd.Index:
+        if self.PM_RANGE is None:
+            daily_format = "%Y-%m-%d"
+            res = []
+            for _day in calendars:
+                res.append(
+                    pd.date_range(
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[0]}",
+                        f"{pd.Timestamp(_day).strftime(daily_format)} {self.AM_RANGE[1]}",
+                        freq="1h",
+                    )
+                )
+            return pd.Index(sorted(set(np.hstack(res))))
+        else:
+            return generate_minutes_calendar_from_daily(
+                calendars, freq="1h", am_range=self.AM_RANGE, pm_range=self.PM_RANGE
+            )
+
+    def _get_1d_calendar_list(self):
+        return get_calendar_list("US_ALL")
+
+    def adjusted_price(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Override to pass correct market hours and frequency for US 1h data"""
+        df = calc_adjusted_price(
+            df=df,
+            _date_field_name=self._date_field_name,
+            _symbol_field_name=self._symbol_field_name,
+            frequence="1h",
+            consistent_1d=self.CONSISTENT_1d,
+            calc_paused=self.CALC_PAUSED_NUM,
+            _1d_data_all=self.all_1d_data,
+            am_range=self.AM_RANGE,
+            pm_range=self.PM_RANGE,
+        )
+        return df
 
     def symbol_to_yahoo(self, symbol):
         return fname_to_code(symbol)
@@ -885,6 +1261,8 @@ class Run(BaseRun):
         end=None,
         check_data_length=None,
         limit_nums=None,
+        auto_normalize=False,
+        qlib_data_1d_dir=None,
     ):
         """download data from Internet
 
@@ -902,6 +1280,10 @@ class Run(BaseRun):
             check data length, if not None and greater than 0, each symbol will be considered complete if its data length is greater than or equal to this value, otherwise it will be fetched again, the maximum number of fetches being (max_collector_count). By default None.
         limit_nums: int
             using for debug, by default None
+        auto_normalize: bool
+            if True, automatically normalize data after download. For intraday intervals (1min, 5min, 15min, 30min, 1h), qlib_data_1d_dir must be provided. Default False.
+        qlib_data_1d_dir: str
+            required if auto_normalize=True and interval is intraday (1min, 5min, 15min, 30min, 1h). Path to existing 1d Qlib data directory.
 
         Notes
         -----
@@ -916,11 +1298,29 @@ class Run(BaseRun):
             $ python collector.py download_data --source_dir ~/.qlib/stock_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 1d
             # get 1m data
             $ python collector.py download_data --source_dir ~/.qlib/stock_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 1m
+            # get 5m, 15m, 30m, 1h data
+            $ python collector.py download_data --source_dir ~/.qlib/stock_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 5m
+            # download and auto-normalize
+            $ python collector.py download_data --source_dir ~/.qlib/stock_data/source --normalize_dir ~/.qlib/stock_data/normalize --region US --start 2025-01-01 --end 2025-12-30 --interval 5min --auto_normalize --qlib_data_1d_dir ~/.qlib/qlib_data/us_data
         """
         if self.interval == "1d" and pd.Timestamp(end) > pd.Timestamp(datetime.datetime.now().strftime("%Y-%m-%d")):
             raise ValueError(f"end_date: {end} is greater than the current date.")
 
+        # Download data
         super(Run, self).download_data(max_collector_count, delay, start, end, check_data_length, limit_nums)
+        
+        # Auto-normalize if requested
+        if auto_normalize:
+            logger.info("Auto-normalizing downloaded data...")
+            intraday_intervals = ["1min", "5min", "15min", "30min", "1h"]
+            if self.interval.lower() in intraday_intervals:
+                if qlib_data_1d_dir is None or not Path(qlib_data_1d_dir).expanduser().exists():
+                    raise ValueError(
+                        f"For intraday intervals ({self.interval}), qlib_data_1d_dir must be provided when auto_normalize=True. "
+                        f"Please provide --qlib_data_1d_dir <path_to_1d_data>"
+                    )
+            self.normalize_data(qlib_data_1d_dir=qlib_data_1d_dir)
+            logger.info("Normalization complete!")
 
     def normalize_data(
         self,
@@ -928,6 +1328,7 @@ class Run(BaseRun):
         symbol_field_name: str = "symbol",
         end_date: str = None,
         qlib_data_1d_dir: str = None,
+        symbols: list = None,
     ):
         """normalize data
 
@@ -947,19 +1348,27 @@ class Run(BaseRun):
                     $ python scripts/data_collector/yahoo/collector.py update_data_to_bin --qlib_data_1d_dir <qlib_data_1d_dir> --trading_date 2021-06-01
                 or:
                     download 1d data, reference: https://github.com/microsoft/qlib/tree/main/scripts/data_collector/yahoo#1d-from-yahoo
+        symbols: list or str, optional
+            List of specific symbols to normalize, or a single symbol as string.
+            If None, normalizes all symbols.
+            Symbols should match CSV filenames exactly (case-insensitive).
+            When using Fire from command line with multiple symbols, use: --symbols='["AAPL","MSFT"]' or pass as separate arguments.
 
         Examples
         ---------
             $ python collector.py normalize_data --source_dir ~/.qlib/stock_data/source --normalize_dir ~/.qlib/stock_data/normalize --region cn --interval 1d
             $ python collector.py normalize_data --qlib_data_1d_dir ~/.qlib/qlib_data/cn_data --source_dir ~/.qlib/stock_data/source_cn_1min --normalize_dir ~/.qlib/stock_data/normalize_cn_1min --region CN --interval 1min
+            $ python collector.py normalize_data --qlib_data_1d_dir ~/.qlib/qlib_data/cn_data --source_dir ~/.qlib/stock_data/source_cn_5min --normalize_dir ~/.qlib/stock_data/normalize_cn_5min --region CN --interval 5min --symbols AAPL MSFT
         """
-        if self.interval.lower() == "1min":
+        # Intraday intervals (1min, 5min, 15min, 30min, 1h) require 1d data for normalization
+        intraday_intervals = ["1min", "5min", "15min", "30min", "1h"]
+        if self.interval.lower() in intraday_intervals:
             if qlib_data_1d_dir is None or not Path(qlib_data_1d_dir).expanduser().exists():
                 raise ValueError(
-                    "If normalize 1min, the qlib_data_1d_dir parameter must be set: --qlib_data_1d_dir <user qlib 1d data >, Reference: https://github.com/microsoft/qlib/tree/main/scripts/data_collector/yahoo#automatic-update-of-daily-frequency-datafrom-yahoo-finance"
+                    f"If normalize {self.interval}, the qlib_data_1d_dir parameter must be set: --qlib_data_1d_dir <user qlib 1d data >, Reference: https://github.com/microsoft/qlib/tree/main/scripts/data_collector/yahoo#automatic-update-of-daily-frequency-datafrom-yahoo-finance"
                 )
         super(Run, self).normalize_data(
-            date_field_name, symbol_field_name, end_date=end_date, qlib_data_1d_dir=qlib_data_1d_dir
+            date_field_name, symbol_field_name, end_date=end_date, qlib_data_1d_dir=qlib_data_1d_dir, symbols=symbols
         )
 
     def normalize_data_1d_extend(
@@ -1043,6 +1452,8 @@ class Run(BaseRun):
             $ python collector.py download_today_data --source_dir ~/.qlib/stock_data/source --region CN --delay 0.1 --interval 1d
             # get 1m data
             $ python collector.py download_today_data --source_dir ~/.qlib/stock_data/source --region CN --delay 0.1 --interval 1m
+            # get 5m, 15m, 30m, 1h data
+            $ python collector.py download_today_data --source_dir ~/.qlib/stock_data/source --region CN --delay 0.1 --interval 5m
         """
         start = datetime.datetime.now().date()
         end = pd.Timestamp(start + pd.Timedelta(days=1)).date()
@@ -1094,8 +1505,10 @@ class Run(BaseRun):
             $ python collector.py update_data_to_bin --qlib_data_1d_dir <user data dir> --skip_download  # Skip download, only normalize
         """
 
-        if self.interval.lower() != "1d":
-            logger.warning(f"currently supports 1d data updates: --interval 1d")
+        # Note: update_data_to_bin is primarily designed for 1d data
+        # For intraday intervals (5min, 15min, 30min, 1h), you may need to use download_data + normalize_data separately
+        if self.interval.lower() not in ["1d", "1min", "5min", "15min", "30min", "1h"]:
+            logger.warning(f"interval {self.interval} may not be fully supported in update_data_to_bin")
 
         # download qlib 1d data
         qlib_data_1d_dir = str(Path(qlib_data_1d_dir).expanduser().resolve())

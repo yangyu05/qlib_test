@@ -23,10 +23,22 @@ class BaseCollector(abc.ABC):
 
     DEFAULT_START_DATETIME_1D = pd.Timestamp("2000-01-01")
     DEFAULT_START_DATETIME_1MIN = pd.Timestamp(datetime.datetime.now() - pd.Timedelta(days=5 * 6 - 1)).date()
+    DEFAULT_START_DATETIME_5MIN = DEFAULT_START_DATETIME_1MIN
+    DEFAULT_START_DATETIME_15MIN = DEFAULT_START_DATETIME_1MIN
+    DEFAULT_START_DATETIME_30MIN = DEFAULT_START_DATETIME_1MIN
+    DEFAULT_START_DATETIME_1H = DEFAULT_START_DATETIME_1MIN
     DEFAULT_END_DATETIME_1D = pd.Timestamp(datetime.datetime.now() + pd.Timedelta(days=1)).date()
     DEFAULT_END_DATETIME_1MIN = DEFAULT_END_DATETIME_1D
+    DEFAULT_END_DATETIME_5MIN = DEFAULT_END_DATETIME_1D
+    DEFAULT_END_DATETIME_15MIN = DEFAULT_END_DATETIME_1D
+    DEFAULT_END_DATETIME_30MIN = DEFAULT_END_DATETIME_1D
+    DEFAULT_END_DATETIME_1H = DEFAULT_END_DATETIME_1D
 
     INTERVAL_1min = "1min"
+    INTERVAL_5min = "5min"
+    INTERVAL_15min = "15min"
+    INTERVAL_30min = "30min"
+    INTERVAL_1h = "1h"
     INTERVAL_1d = "1d"
 
     def __init__(
@@ -54,7 +66,7 @@ class BaseCollector(abc.ABC):
         delay: float
             time.sleep(delay), default 0
         interval: str
-            freq, value from [1min, 1d], default 1d
+            freq, value from [1min, 5min, 15min, 30min, 1h, 1d], default 1d
         start: str
             start datetime, default None
         end: str
@@ -118,7 +130,7 @@ class BaseCollector(abc.ABC):
         ----------
         symbol: str
         interval: str
-            value from [1min, 1d]
+            value from [1min, 5min, 15min, 30min, 1h, 1d]
         start_datetime: pd.Timestamp
         end_datetime: pd.Timestamp
 
@@ -287,40 +299,122 @@ class Normalize:
 
     def _executor(self, file_path: Path):
         file_path = Path(file_path)
+        try:
+            # some symbol_field values such as TRUE, NA are decoded as True(bool), NaN(np.float) by pandas default csv parsing.
+            # manually defines dtype and na_values of the symbol_field.
+            default_na = pd._libs.parsers.STR_NA_VALUES  # pylint: disable=I1101
+            symbol_na = default_na.copy()
+            symbol_na.remove("NA")
+            columns = pd.read_csv(file_path, nrows=0).columns
+            df = pd.read_csv(
+                file_path,
+                dtype={self._symbol_field_name: str},
+                keep_default_na=False,
+                na_values={col: symbol_na if col == self._symbol_field_name else default_na for col in columns},
+            )
 
-        # some symbol_field values such as TRUE, NA are decoded as True(bool), NaN(np.float) by pandas default csv parsing.
-        # manually defines dtype and na_values of the symbol_field.
-        default_na = pd._libs.parsers.STR_NA_VALUES  # pylint: disable=I1101
-        symbol_na = default_na.copy()
-        symbol_na.remove("NA")
-        columns = pd.read_csv(file_path, nrows=0).columns
-        df = pd.read_csv(
-            file_path,
-            dtype={self._symbol_field_name: str},
-            keep_default_na=False,
-            na_values={col: symbol_na if col == self._symbol_field_name else default_na for col in columns},
-        )
+            # NOTE: It has been reported that there may be some problems here, and the specific issues will be dealt with when they are identified.
+            df = self._normalize_obj.normalize(df)
+            if df is not None and not df.empty:
+                if self._end_date is not None:
+                    # Use format='mixed' to handle both date-only and datetime strings
+                    try:
+                        df_dates = pd.to_datetime(df[self._date_field_name], format='mixed', errors='coerce')
+                    except (ValueError, TypeError):
+                        # Fallback: try without format specification
+                        df_dates = pd.to_datetime(df[self._date_field_name], errors='coerce')
+                    end_date_ts = pd.Timestamp(self._end_date)
+                    _mask = df_dates <= end_date_ts
+                    df = df[_mask]
+                df.to_csv(self._target_dir.joinpath(file_path.name), index=False)
+        except KeyError as e:
+            # Provide detailed error information
+            if "None" in str(e) or e.args and e.args[0] is None:
+                logger.error(f"KeyError: None in file {file_path.name}")
+                logger.error(f"File path: {file_path}")
+                logger.error(f"Error details: {e}")
+                import traceback
+                logger.error(f"Traceback: {traceback.format_exc()}")
+            raise
+        except Exception as e:
+            # Catch any other errors and provide context
+            logger.error(f"Error processing file {file_path.name}: {e}")
+            logger.error(f"File path: {file_path}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
+            raise
 
-        # NOTE: It has been reported that there may be some problems here, and the specific issues will be dealt with when they are identified.
-        df = self._normalize_obj.normalize(df)
-        if df is not None and not df.empty:
-            if self._end_date is not None:
-                # Use format='mixed' to handle both date-only and datetime strings
-                try:
-                    df_dates = pd.to_datetime(df[self._date_field_name], format='mixed', errors='coerce')
-                except (ValueError, TypeError):
-                    # Fallback: try without format specification
-                    df_dates = pd.to_datetime(df[self._date_field_name], errors='coerce')
-                end_date_ts = pd.Timestamp(self._end_date)
-                _mask = df_dates <= end_date_ts
-                df = df[_mask]
-            df.to_csv(self._target_dir.joinpath(file_path.name), index=False)
-
-    def normalize(self):
+    def normalize(self, symbols=None):
+        """
+        Normalize data from source directory.
+        
+        Parameters
+        ----------
+        symbols: list or str, optional
+            List of specific symbols to normalize, or a single symbol as string.
+            If None, normalizes all symbols.
+            Symbols should match CSV filenames exactly (case-insensitive).
+            When using Fire from command line, pass as: --symbols AAPL MSFT (space-separated)
+        """
         logger.info("normalize data......")
-
+        
+        if symbols is not None:
+            # Handle different input types from Fire
+            # Fire might pass: string, list, or tuple
+            # When Fire receives --symbols AAPL, it might iterate over the string
+            if isinstance(symbols, str):
+                # Single symbol as string - check if it's actually multiple symbols separated by space/comma
+                if ',' in symbols:
+                    symbols_list = [s.strip() for s in symbols.split(',')]
+                elif ' ' in symbols:
+                    symbols_list = [s.strip() for s in symbols.split()]
+                else:
+                    symbols_list = [symbols]
+            elif isinstance(symbols, (list, tuple)):
+                symbols_list = list(symbols)
+                # Check if Fire split a string into characters (e.g., "AAPL" -> ['A','A','P','L'])
+                # This happens when Fire iterates over a string
+                if len(symbols_list) > 0:
+                    # If we have many single-character items, it's likely a split string
+                    single_chars = sum(1 for s in symbols_list if isinstance(s, str) and len(s) == 1)
+                    if single_chars == len(symbols_list) and len(symbols_list) > 1:
+                        # Likely a split string - join them back
+                        joined_symbol = ''.join(symbols_list)
+                        logger.warning(f"Symbols appear to be split into characters: {symbols_list}")
+                        logger.info(f"Reconstructing as single symbol: {joined_symbol}")
+                        symbols_list = [joined_symbol]
+            else:
+                # Convert to string and treat as single symbol
+                symbols_list = [str(symbols)]
+            
+            # Remove empty strings and convert to lowercase for case-insensitive matching
+            symbols_list = [s for s in symbols_list if s]  # Remove empty strings
+            symbols_lower = [s.lower() for s in symbols_list]
+            logger.info(f"Filtering to normalize only {len(symbols_list)} specified symbol(s): {symbols_list}")
+        
         with ProcessPoolExecutor(max_workers=self._max_workers) as worker:
             file_list = list(self._source_dir.glob("*.csv"))
+            
+            # Filter by symbols if specified
+            if symbols is not None:
+                original_count = len(file_list)
+                # Use exact matching (not substring)
+                file_list = [
+                    f for f in file_list 
+                    if f.stem.lower() in symbols_lower
+                ]
+                filtered_count = len(file_list)
+                logger.info(f"Filtered from {original_count} to {filtered_count} files matching specified symbols")
+                
+                if filtered_count == 0:
+                    logger.warning(f"No CSV files found matching the specified symbols: {symbols_list}")
+                    available_files = [f.stem for f in list(self._source_dir.glob("*.csv"))[:20]]
+                    logger.warning(f"Available files (first 20): {available_files}")
+                    return
+                else:
+                    matched_files = [f.stem for f in file_list]
+                    logger.info(f"Matched files: {matched_files}")
+            
             with tqdm(total=len(file_list)) as p_bar:
                 for _ in worker.map(self._executor, file_list):
                     p_bar.update()
@@ -339,7 +433,7 @@ class BaseRun(abc.ABC):
         max_workers: int
             Concurrent number, default is 1; Concurrent number, default is 1; when collecting data, it is recommended that max_workers be set to 1
         interval: str
-            freq, value from [1min, 1d], default 1d
+            freq, value from [1min, 5min, 15min, 30min, 1h, 1d], default 1d
         """
         if source_dir is None:
             source_dir = Path(self.default_base_dir).joinpath("source")
@@ -403,6 +497,8 @@ class BaseRun(abc.ABC):
             $ python collector.py download_data --source_dir ~/.qlib/instrument_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 1d
             # get 1m data
             $ python collector.py download_data --source_dir ~/.qlib/instrument_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 1m
+            # get 5m, 15m, 30m, 1h data
+            $ python collector.py download_data --source_dir ~/.qlib/instrument_data/source --region CN --start 2020-11-01 --end 2020-11-10 --delay 0.1 --interval 5m
         """
 
         _class = getattr(self._cur_module, self.collector_class_name)  # type: Type[BaseCollector]
@@ -419,7 +515,7 @@ class BaseRun(abc.ABC):
             **kwargs,
         ).collector_data()
 
-    def normalize_data(self, date_field_name: str = "date", symbol_field_name: str = "symbol", **kwargs):
+    def normalize_data(self, date_field_name: str = "date", symbol_field_name: str = "symbol", symbols: list = None, **kwargs):
         """normalize data
 
         Parameters
@@ -428,10 +524,14 @@ class BaseRun(abc.ABC):
             date field name, default date
         symbol_field_name: str
             symbol field name, default symbol
+        symbols: list, optional
+            List of specific symbols to normalize. If None, normalizes all symbols.
+            Symbols should match CSV filenames (case-insensitive).
 
         Examples
         ---------
             $ python collector.py normalize_data --source_dir ~/.qlib/instrument_data/source --normalize_dir ~/.qlib/instrument_data/normalize --region CN --interval 1d
+            $ python collector.py normalize_data --source_dir ~/.qlib/instrument_data/source --normalize_dir ~/.qlib/instrument_data/normalize --region US --interval 5min --symbols AAPL MSFT GOOGL
         """
         _class = getattr(self._cur_module, self.normalize_class_name)
         yc = Normalize(
@@ -443,4 +543,4 @@ class BaseRun(abc.ABC):
             symbol_field_name=symbol_field_name,
             **kwargs,
         )
-        yc.normalize()
+        yc.normalize(symbols=symbols)
